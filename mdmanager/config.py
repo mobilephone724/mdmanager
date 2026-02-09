@@ -1,10 +1,9 @@
 """Configuration management for mdmanager."""
 
 import os
-import yaml
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
-from typing import List, Optional
+from typing import List, Optional, Set
 
 
 @dataclass
@@ -15,10 +14,18 @@ class Config:
     repo_root: Path = field(default_factory=lambda: Path.cwd())
 
     # File patterns
-    image_extensions: List[str] = field(default_factory=lambda: [
-        '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp'
-    ])
-    markdown_extensions: List[str] = field(default_factory=lambda: ['.md'])
+    image_extensions: Set[str] = field(default_factory=lambda: {
+        '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico', '.tiff'
+    })
+    markdown_extensions: Set[str] = field(default_factory=lambda: {'.md', '.markdown'})
+
+    # Attachment extensions (PDFs, docs, etc. managed like images)
+    attachment_extensions: Set[str] = field(default_factory=lambda: {
+        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+        '.zip', '.tar', '.gz', '.rar',
+        '.mp3', '.mp4', '.avi', '.mov',
+        '.txt', '.csv', '.json', '.xml'
+    })
 
     # Ignore patterns (gitignore-style)
     ignore_patterns: List[str] = field(default_factory=lambda: [
@@ -31,88 +38,47 @@ class Config:
         '*.pyc',
         '.DS_Store',
         'orphans/**',
+        'node_modules/**',
+        '.venv/**',
+        'venv/**',
+        'build/**',
+        'dist/**',
     ])
-
-    # Daemon settings
-    debounce_ms: int = 500
-    full_scan_interval: int = 300  # seconds
-
-    # Database settings
-    data_dir: Path = field(default_factory=lambda: Path.home() / '.local' / 'share' / 'mdmanager')
-    db_name: str = 'state.db'
-    log_name: str = 'mdmanager.log'
-    pid_name: str = 'mdmanager.pid'
-
-    # Conflict resolution
-    conflict_strategy: str = 'timestamp'  # 'timestamp', 'suffix', 'keep_both'
 
     # External image download settings
     auto_download_external_images: bool = True
     download_timeout: int = 30  # seconds
     max_download_size: int = 10 * 1024 * 1024  # 10MB
-    blocked_domains: list = None  # Domains to skip downloading from
-    allowed_domains: list = None  # If set, only download from these domains
+    blocked_domains: List[str] = field(default_factory=list)
+    allowed_domains: Optional[List[str]] = None
 
     def __post_init__(self):
-        # Initialize mutable defaults
-        if self.blocked_domains is None:
-            self.blocked_domains = []
-        if self.allowed_domains is None:
-            self.allowed_domains = []
+        # Ensure all extension sets are lowercase
+        self.image_extensions = {e.lower() for e in self.image_extensions}
+        self.markdown_extensions = {e.lower() for e in self.markdown_extensions}
+        self.attachment_extensions = {e.lower() for e in self.attachment_extensions}
 
-    @property
-    def db_path(self) -> Path:
-        return self.data_dir / self.db_name
+    def is_image(self, path: Path) -> bool:
+        """Check if a path is an image file based on extension."""
+        return path.suffix.lower() in self.image_extensions
 
-    @property
-    def log_path(self) -> Path:
-        return self.data_dir / self.log_name
+    def is_attachment(self, path: Path) -> bool:
+        """Check if a path is an attachment file based on extension."""
+        return path.suffix.lower() in self.attachment_extensions
 
-    @property
-    def pid_path(self) -> Path:
-        return self.data_dir / self.pid_name
+    def is_managed_file(self, path: Path) -> bool:
+        """Check if a path is a managed file (image or attachment)."""
+        return self.is_image(path) or self.is_attachment(path)
 
-    @classmethod
-    def load(cls, path: Optional[Path] = None) -> 'Config':
-        """Load configuration from file."""
-        if path is None:
-            path = cls._default_config_path()
+    def is_markdown(self, path: Path) -> bool:
+        """Check if a path is a markdown file based on extension."""
+        return path.suffix.lower() in self.markdown_extensions
 
-        if path.exists():
-            with open(path, 'r') as f:
-                data = yaml.safe_load(f)
-            # Convert path strings to Path objects
-            if 'repo_root' in data:
-                data['repo_root'] = Path(data['repo_root']).expanduser().resolve()
-            if 'data_dir' in data:
-                data['data_dir'] = Path(data['data_dir']).expanduser()
-            return cls(**data)
-
-        return cls()
-
-    def save(self, path: Optional[Path] = None) -> None:
-        """Save configuration to file."""
-        if path is None:
-            path = self._default_config_path()
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        data = asdict(self)
-        # Convert Path objects to strings
-        data['repo_root'] = str(data['repo_root'])
-        data['data_dir'] = str(data['data_dir'])
-
-        with open(path, 'w') as f:
-            yaml.dump(data, f, default_flow_style=False)
-
-    @staticmethod
-    def _default_config_path() -> Path:
-        """Get default configuration file path."""
-        config_dir = Path.home() / '.config' / 'mdmanager'
-        config_dir.mkdir(parents=True, exist_ok=True)
-        return config_dir / 'config.yaml'
+    def get_all_asset_extensions(self) -> Set[str]:
+        """Get all asset extensions (images + attachments)."""
+        return self.image_extensions | self.attachment_extensions
 
 
 def get_config() -> Config:
     """Get global configuration instance."""
-    return Config.load()
+    return Config()

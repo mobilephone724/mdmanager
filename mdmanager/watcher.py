@@ -92,7 +92,12 @@ class MarkdownEventHandler(FileSystemEventHandler):
 
     def _should_watch(self, path: str) -> bool:
         """Check if a path should be watched based on ignore patterns."""
-        rel_path = Path(path).relative_to(self.config.repo_root)
+        path_obj = Path(path)
+        try:
+            rel_path = path_obj.relative_to(self.config.repo_root)
+        except ValueError:
+            return False
+
         rel_path_str = str(rel_path)
 
         for pattern in self.config.ignore_patterns:
@@ -106,11 +111,10 @@ class MarkdownEventHandler(FileSystemEventHandler):
                     if fnmatch.fnmatch(remainder, parts[1].lstrip('/')):
                         return False
 
-        # Check extensions
-        path_obj = Path(path)
-        if path_obj.suffix.lower() in self.config.image_extensions:
+        # Check extensions using config methods
+        if self.config.is_managed_file(path_obj):
             return True
-        if path_obj.suffix.lower() in self.config.markdown_extensions:
+        if self.config.is_markdown(path_obj):
             return True
 
         return False
@@ -121,7 +125,7 @@ class FileWatcher:
 
     def __init__(self, config: Optional[Config] = None):
         self.config = config or Config()
-        self.debouncer = EventDebouncer(self.config.debounce_ms)
+        self.debouncer = EventDebouncer(500)  # 500ms debounce
         self.event_handler = MarkdownEventHandler(self.debouncer, self.config)
         self.observer: Optional[Observer] = None
         self.running = False
@@ -179,5 +183,5 @@ class FileWatcher:
     def flush(self) -> List[DebouncedEvent]:
         """Force flush all pending events."""
         # Wait for debounce period
-        time.sleep(self.config.debounce_ms / 1000.0 + 0.1)
+        time.sleep(0.6)
         return self.debouncer.get_ready_events()

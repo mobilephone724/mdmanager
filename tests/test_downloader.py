@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from mdmanager.config import Config
-from mdmanager.database import Database
+from mdmanager.document import DocumentStore
 from mdmanager.document import Document, ImageReference
 from mdmanager.downloader import ImageDownloader, DownloadResult, should_download_url
 from mdmanager.healer import Healer
@@ -42,7 +42,6 @@ class TestImageDownloader:
         assert result.success is True
         assert result.local_path is not None
         assert result.local_path.exists()
-        assert result.filename.startswith("0001-")
         assert result.content_hash is not None
         assert "Downloaded" in result.message or "already exists" in result.message
 
@@ -155,23 +154,18 @@ class TestHealerExternalReferences:
             repo_root = Path(tmpdir) / "repo"
             repo_root.mkdir()
 
-            # Create data directory
-            data_dir = Path(tmpdir) / "data"
-            data_dir.mkdir()
-
             config = Config(
                 repo_root=repo_root,
-                data_dir=data_dir,
                 auto_download_external_images=True
             )
-            db = Database(config)
-            healer = Healer(db, config)
+            store = DocumentStore(repo_root)
+            healer = Healer(store, config)
 
-            yield repo_root, config, db, healer
+            yield repo_root, config, store, healer
 
     def test_heal_external_reference_downloads_image(self, temp_repo):
         """Test that external references trigger download."""
-        repo_root, config, db, healer = temp_repo
+        repo_root, config, store, healer = temp_repo
 
         # Create a document with external reference
         doc_dir = repo_root / "docs"
@@ -183,13 +177,13 @@ class TestHealerExternalReferences:
         doc_path.write_text("![Python Logo](https://www.python.org/static/community_logos/python-logo.png)")
 
         doc = Document.from_file(doc_path)
-        doc_id = db.upsert_document(doc_path, "0001", doc.content_hash)
+        store.add_document(doc)
 
         # Get the external reference
         external_ref = [r for r in doc.image_refs if r.is_external][0]
 
         # Heal the external reference
-        result = healer._heal_external_reference(doc, doc_id, external_ref)
+        result = healer._heal_external_reference(doc, external_ref)
 
         assert result.success is True
         assert result.action_taken in ["downloaded", "existing", "skipped"]
@@ -201,7 +195,7 @@ class TestHealerExternalReferences:
 
     def test_heal_external_reference_skips_when_disabled(self, temp_repo):
         """Test that external references are skipped when auto_download is disabled."""
-        repo_root, config, db, healer = temp_repo
+        repo_root, config, store, healer = temp_repo
         healer.auto_download = False
 
         # Create a document with external reference
@@ -209,9 +203,6 @@ class TestHealerExternalReferences:
         doc_dir.mkdir()
         doc_path = doc_dir / "0002-test.md"
         doc_path.write_text("![Test](https://example.com/image.png)")
-
-        doc = Document.from_file(doc_path)
-        doc_id = db.upsert_document(doc_path, "0002", doc.content_hash)
 
         # Process the document
         results = healer.heal_document(doc_path)
@@ -224,7 +215,7 @@ class TestHealerExternalReferences:
 
     def test_heal_external_reference_updates_markdown(self, temp_repo):
         """Test that markdown is updated after downloading."""
-        repo_root, config, db, healer = temp_repo
+        repo_root, config, store, healer = temp_repo
 
         # Create a document with external reference
         doc_dir = repo_root / "docs"
@@ -237,48 +228,19 @@ class TestHealerExternalReferences:
         doc_path.write_text(f"![Logo]({original_url})")
 
         doc = Document.from_file(doc_path)
-        doc_id = db.upsert_document(doc_path, "0003", doc.content_hash)
+        store.add_document(doc)
 
         # Get the external reference
         external_ref = [r for r in doc.image_refs if r.is_external][0]
 
         # Heal the external reference
-        result = healer._heal_external_reference(doc, doc_id, external_ref)
+        result = healer._heal_external_reference(doc, external_ref)
 
         # If download was successful, check markdown was updated
         if result.success and result.action_taken == "downloaded":
             updated_content = doc_path.read_text()
             assert "./assets/" in updated_content
             assert original_url not in updated_content
-
-    def test_url_mapping_storage(self, temp_repo):
-        """Test that URL mappings are stored in database."""
-        repo_root, config, db, healer = temp_repo
-
-        # Create a document with external reference
-        doc_dir = repo_root / "docs"
-        doc_dir.mkdir()
-        assets_dir = doc_dir / "assets"
-        assets_dir.mkdir()
-
-        doc_path = doc_dir / "0004-test.md"
-        url = "https://www.python.org/static/community_logos/python-logo.png"
-        doc_path.write_text(f"![Logo]({url})")
-
-        doc = Document.from_file(doc_path)
-        doc_id = db.upsert_document(doc_path, "0004", doc.content_hash)
-
-        # Get the external reference
-        external_ref = [r for r in doc.image_refs if r.is_external][0]
-
-        # Heal the external reference
-        result = healer._heal_external_reference(doc, doc_id, external_ref)
-
-        # If download was successful, check URL mapping was stored
-        if result.success and result.action_taken == "downloaded":
-            asset_record = db.get_asset_by_url(url)
-            # The URL mapping should exist
-            assert asset_record is not None
 
 
 class TestDaemonAutoDownload:
@@ -290,15 +252,10 @@ class TestDaemonAutoDownload:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo_root = Path(tmpdir) / "repo"
             repo_root.mkdir()
-            data_dir = Path(tmpdir) / "data"
-            data_dir.mkdir()
 
             config = Config(
                 repo_root=repo_root,
-                data_dir=data_dir,
                 auto_download_external_images=True,
-                debounce_ms=100,  # Fast debounce for testing
-                full_scan_interval=999999  # Long interval, we don't want periodic scans
             )
 
             yield repo_root, config
@@ -307,11 +264,10 @@ class TestDaemonAutoDownload:
         """Test that file watcher detects new files with external images."""
         from mdmanager.watcher import FileWatcher
         from mdmanager.healer import Healer
-        from mdmanager.database import Database
 
         repo_root, config = temp_repo
-        db = Database(config)
-        healer = Healer(db, config)
+        store = DocumentStore(repo_root)
+        healer = Healer(store, config)
 
         # Track events
         processed_events = []
@@ -354,11 +310,10 @@ class TestDaemonAutoDownload:
         """Test that file watcher handles modifications with new external images."""
         from mdmanager.watcher import FileWatcher
         from mdmanager.healer import Healer
-        from mdmanager.database import Database
 
         repo_root, config = temp_repo
-        db = Database(config)
-        healer = Healer(db, config)
+        store = DocumentStore(repo_root)
+        healer = Healer(store, config)
 
         # Track events
         processed_events = []
@@ -411,18 +366,16 @@ class TestRealWorldScenarios:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo_root = Path(tmpdir) / "repo"
             repo_root.mkdir()
-            data_dir = Path(tmpdir) / "data"
-            data_dir.mkdir()
 
-            config = Config(repo_root=repo_root, data_dir=data_dir)
-            db = Database(config)
-            healer = Healer(db, config)
+            config = Config(repo_root=repo_root)
+            store = DocumentStore(repo_root)
+            healer = Healer(store, config)
 
-            yield repo_root, config, db, healer
+            yield repo_root, config, store, healer
 
     def test_multiple_external_images_in_one_document(self, temp_repo):
         """Test handling multiple external images in a single document."""
-        repo_root, config, db, healer = temp_repo
+        repo_root, config, store, healer = temp_repo
 
         doc_dir = repo_root / "docs"
         doc_dir.mkdir()
@@ -440,13 +393,13 @@ Some text between images.
 """)
 
         doc = Document.from_file(doc_path)
-        doc_id = db.upsert_document(doc_path, "0005", doc.content_hash)
+        store.add_document(doc)
 
         # Process all external references
         external_refs = [r for r in doc.image_refs if r.is_external]
         results = []
         for ref in external_refs:
-            result = healer._heal_external_reference(doc, doc_id, ref)
+            result = healer._heal_external_reference(doc, ref)
             results.append(result)
 
         # At least one should succeed (network permitting)
@@ -455,7 +408,7 @@ Some text between images.
 
     def test_external_image_already_downloaded(self, temp_repo):
         """Test that already-downloaded images are detected and reused."""
-        repo_root, config, db, healer = temp_repo
+        repo_root, config, store, healer = temp_repo
 
         doc_dir = repo_root / "docs"
         doc_dir.mkdir()
@@ -469,10 +422,10 @@ Some text between images.
         doc1_path.write_text(f"![Logo]({url})")
 
         doc1 = Document.from_file(doc1_path)
-        doc1_id = db.upsert_document(doc1_path, "0006", doc1.content_hash)
+        store.add_document(doc1)
 
         external_ref1 = [r for r in doc1.image_refs if r.is_external][0]
-        result1 = healer._heal_external_reference(doc1, doc1_id, external_ref1)
+        result1 = healer._heal_external_reference(doc1, external_ref1)
 
         if result1.success and result1.action_taken == "downloaded":
             # Second document references same URL
@@ -480,10 +433,10 @@ Some text between images.
             doc2_path.write_text(f"![Logo]({url})")
 
             doc2 = Document.from_file(doc2_path)
-            doc2_id = db.upsert_document(doc2_path, "0007", doc2.content_hash)
+            store.add_document(doc2)
 
             external_ref2 = [r for r in doc2.image_refs if r.is_external][0]
-            result2 = healer._heal_external_reference(doc2, doc2_id, external_ref2)
+            result2 = healer._heal_external_reference(doc2, external_ref2)
 
             # Should detect existing download
             assert result2.success is True

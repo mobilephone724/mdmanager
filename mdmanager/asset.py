@@ -1,16 +1,15 @@
 """Asset model and operations."""
 
 import hashlib
-import re
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, List, Set
+from typing import Optional, Set
 from dataclasses import dataclass
 
 
 @dataclass
 class Asset:
-    """Represents an image asset."""
+    """Represents a file asset (image, PDF, or other attachment)."""
 
     filename: str
     path: Path
@@ -19,7 +18,15 @@ class Asset:
 
     # Image extensions we support
     IMAGE_EXTENSIONS: Set[str] = frozenset([
-        '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp'
+        '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico', '.tiff'
+    ])
+
+    # Attachment extensions (non-image files managed like assets)
+    ATTACHMENT_EXTENSIONS: Set[str] = frozenset([
+        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+        '.zip', '.tar', '.gz', '.rar',
+        '.mp3', '.mp4', '.avi', '.mov',
+        '.txt', '.csv', '.json', '.xml'
     ])
 
     @classmethod
@@ -38,6 +45,16 @@ class Asset:
     def is_image(cls, path: Path) -> bool:
         """Check if a path is an image file."""
         return path.suffix.lower() in cls.IMAGE_EXTENSIONS
+
+    @classmethod
+    def is_attachment(cls, path: Path) -> bool:
+        """Check if a path is an attachment file (non-image asset)."""
+        return path.suffix.lower() in cls.ATTACHMENT_EXTENSIONS
+
+    @classmethod
+    def is_managed_file(cls, path: Path) -> bool:
+        """Check if a path is a managed file (image or attachment)."""
+        return cls.is_image(path) or cls.is_attachment(path)
 
     def compute_hash(self) -> str:
         """Compute MD5 hash of the asset content."""
@@ -74,25 +91,3 @@ def inject_suffix(filename: str, suffix: int) -> str:
     path = Path(filename)
     new_name = f"{path.stem}-copy-{suffix}{path.suffix}"
     return new_name
-
-
-def extract_doc_id_from_asset(filename: str) -> Optional[str]:
-    """Extract document ID from asset filename.
-
-    Asset format: ${doc-id}-${seq-num}-${name}.${timestamp}.{ext}
-    Example: 0016-001-parallel_one-pass_hash_join.2024_02_12_1707674700.svg
-             -> 0016
-    """
-    # Match 4-digit document ID at start of filename
-    match = re.match(r'^(\d{4})-', filename)
-    return match.group(1) if match else None
-
-
-def generate_asset_filename(doc_id: str, seq_num: int, name: str, ext: str) -> str:
-    """Generate a new asset filename following the naming convention.
-
-    Format: ${doc-id}-${seq-num}-${name}.${timestamp}.{ext}
-    """
-    timestamp = int(datetime.now().timestamp())
-    timestamp_str = datetime.now().strftime("%Y_%m_%d_%H%M%S")
-    return f"{doc_id}-{seq_num:03d}-{name}.{timestamp_str}{ext}"

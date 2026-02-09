@@ -5,89 +5,35 @@ import argparse
 from pathlib import Path
 from typing import Optional
 
-from .database import Database
+from .document import DocumentStore
+from .asset import Asset
 from .config import Config, get_config
-from .daemon import start_daemon, stop_daemon, daemon_status, Daemon
+from .daemon import Daemon
 from .healer import Healer
 from .analyzer import Analyzer
-from .document import scan_repository, Document
 
 
 def cmd_init(args) -> int:
-    """Initialize mdmanager configuration and database."""
+    """Initialize mdmanager for the current directory."""
     config = Config()
+    store = DocumentStore(config.repo_root)
 
-    # Save default configuration
-    config.save()
-    print(f"Configuration created at: {config._default_config_path()}")
-
-    # Initialize database
-    db = Database(config)
-    print(f"Database initialized at: {config.db_path}")
+    print(f"Initializing mdmanager in: {config.repo_root}")
 
     # Initial scan
     print("Performing initial repository scan...")
-    docs, assets = scan_repository(config.repo_root)
+    docs, assets = store.scan()
     print(f"Found {len(docs)} documents and {len(assets)} assets")
 
-    for doc in docs:
-        db.upsert_document(
-            path=doc.path,
-            doc_id=doc.doc_id,
-            content_hash=doc.content_hash
-        )
-
-    for asset in assets:
-        db.upsert_asset(
-            filename=asset.filename,
-            path=asset.path,
-            content_hash=asset.content_hash,
-            size=asset.size
-        )
-
     print("Initialization complete!")
-    return 0
-
-
-def cmd_start(args) -> int:
-    """Start the background daemon."""
-    config = get_config()
-
-    if args.foreground:
-        # Run in foreground
-        daemon = Daemon(config)
-        return 0 if daemon.start() else 1
-    else:
-        # Run in background
-        return 0 if start_daemon(config) else 1
-
-
-def cmd_stop(args) -> int:
-    """Stop the background daemon."""
-    return 0 if stop_daemon() else 1
-
-
-def cmd_status(args) -> int:
-    """Show daemon status."""
-    status = daemon_status()
-
-    if status['running']:
-        print(f"Daemon is running (PID: {status['pid']})")
-        if status['uptime']:
-            hours = status['uptime'] // 3600
-            minutes = (status['uptime'] % 3600) // 60
-            print(f"Uptime: {hours}h {minutes}m")
-    else:
-        print("Daemon is not running")
-
     return 0
 
 
 def cmd_check(args) -> int:
     """Run one-time integrity check."""
     config = get_config()
-    db = Database(config)
-    healer = Healer(db, config)
+    store = DocumentStore(config.repo_root)
+    healer = Healer(store, config)
 
     print("Running integrity check...")
     issues = healer.check_integrity()
@@ -120,14 +66,16 @@ def cmd_check(args) -> int:
 def cmd_repair(args) -> int:
     """Force repair all issues."""
     config = get_config()
-    db = Database(config)
-    healer = Healer(db, config)
+    store = DocumentStore(config.repo_root)
+    healer = Healer(store, config)
 
     print("Running repair...")
-    results = healer.repair_all()
+    results = healer.heal_all()
 
     print(f"\nDocuments processed: {results['documents_processed']}")
     print(f"Assets copied: {results['assets_copied']}")
+    print(f"Cross-references fixed: {results['cross_references_fixed']}")
+    print(f"External images downloaded: {results['external_downloaded']}")
 
     if results['errors']:
         print(f"\nErrors ({len(results['errors'])}):")
@@ -140,17 +88,29 @@ def cmd_repair(args) -> int:
 def cmd_stats(args) -> int:
     """Show repository statistics."""
     config = get_config()
-    db = Database(config)
+    store = DocumentStore(config.repo_root)
 
-    stats = db.get_stats()
+    # Scan to get current stats
+    store.scan()
+
+    # Count images vs attachments
+    image_count = sum(1 for a in store.assets.values() if Asset.is_image(a.path))
+    attachment_count = sum(1 for a in store.assets.values() if Asset.is_attachment(a.path))
+
+    # Find orphan assets using the proper method
+    orphans = store.scan_for_orphan_assets()
+    orphan_count = len(orphans)
+
+    # Count referenced assets (total - orphans)
+    referenced_count = len(store.assets) - orphan_count
 
     print("Repository Statistics:")
-    print(f"  Active documents: {stats['active_documents']}")
-    print(f"  Deleted documents: {stats['deleted_documents']}")
-    print(f"  Active assets: {stats['active_assets']}")
-    print(f"  Orphan assets: {stats['orphan_assets']}")
-    print(f"  Total references: {stats['total_references']}")
-    print(f"  Shared assets (cross-references): {stats['shared_assets']}")
+    print(f"  Documents: {len(store.documents)}")
+    print(f"  Total assets: {len(store.assets)}")
+    print(f"    Images: {image_count}")
+    print(f"    Attachments (PDFs, etc.): {attachment_count}")
+    print(f"  Referenced assets: {referenced_count}")
+    print(f"  Orphan assets: {orphan_count}")
 
     return 0
 
@@ -158,18 +118,59 @@ def cmd_stats(args) -> int:
 def cmd_cleanup(args) -> int:
     """Move orphan assets to orphans directory."""
     config = get_config()
-    db = Database(config)
-    healer = Healer(db, config)
+    store = DocumentStore(config.repo_root)
+    healer = Healer(store, config)
 
-    print("Cleaning up orphan assets...")
-    moved = healer.cleanup_orphans()
+    # IMPORTANT: Must scan first to populate documents and assets!
+    print("Scanning repository...")
+    store.scan()
 
-    if moved:
-        print(f"Moved {len(moved)} orphan assets to orphans/")
-        for path in moved:
-            print(f"  - {path}")
+    # Debug: show what we found
+    print(f"\nDocuments found: {len(store.documents)}")
+    for doc_path, doc in store.documents.items():
+        print(f"  - {doc_path}")
+        for ref in doc.image_refs:
+            print(f"      refs: {ref.filename}")
+
+    print(f"\nAssets found: {len(store.assets)}")
+    for asset_path, asset in store.assets.items():
+        print(f"  - {asset.filename}")
+
+    # Find and move orphans
+    print("\nChecking for orphans...")
+    orphans = store.scan_for_orphan_assets()
+
+    print(f"\nFound {len(orphans)} orphan assets:")
+    for orphan in orphans:
+        print(f"  - {orphan.filename}")
+
+    if orphans:
+        print("\nMoving orphans to orphans/ directory...")
+        # Don't call healer.cleanup_orphans() as it would scan again
+        # Instead do the move directly
+        import shutil
+        move_to = config.repo_root / 'orphans'
+        move_to.mkdir(parents=True, exist_ok=True)
+        moved = []
+
+        for asset in orphans:
+            if asset.path.exists():
+                target = move_to / asset.filename
+                # Handle name collision
+                counter = 1
+                while target.exists():
+                    stem = Path(asset.filename).stem
+                    suffix = Path(asset.filename).suffix
+                    target = move_to / f"{stem}_{counter}{suffix}"
+                    counter += 1
+
+                shutil.move(str(asset.path), str(target))
+                moved.append(str(asset.path))
+                print(f"  Moved: {asset.filename}")
+
+        print(f"\nMoved {len(moved)} orphan assets to orphans/")
     else:
-        print("No orphan assets found")
+        print("\nNo orphan assets to move.")
 
     return 0
 
@@ -177,8 +178,8 @@ def cmd_cleanup(args) -> int:
 def cmd_scan(args) -> int:
     """Force a full repository scan."""
     config = get_config()
-    db = Database(config)
-    analyzer = Analyzer(db, config)
+    store = DocumentStore(config.repo_root)
+    analyzer = Analyzer(store, config)
 
     print("Running full repository scan...")
     issues = analyzer.scan_for_issues()
@@ -196,21 +197,18 @@ def cmd_scan(args) -> int:
 def cmd_download_external(args) -> int:
     """Download all external images in existing documents."""
     config = get_config()
-    db = Database(config)
-    healer = Healer(db, config)
+    store = DocumentStore(config.repo_root)
+    healer = Healer(store, config)
 
     # Find all documents with external references
     print("Scanning for external image references...")
-    external_refs = []
+    store.scan()
 
-    for doc_path in config.repo_root.rglob('*.md'):
-        try:
-            doc = Document.from_file(doc_path)
-            for ref in doc.image_refs:
-                if ref.is_external:
-                    external_refs.append((doc, ref))
-        except Exception as e:
-            print(f"Warning: Failed to parse {doc_path}: {e}")
+    external_refs = []
+    for doc in store.documents.values():
+        for ref in doc.image_refs:
+            if ref.is_external:
+                external_refs.append((doc, ref))
 
     if not external_refs:
         print("No external image references found.")
@@ -218,36 +216,17 @@ def cmd_download_external(args) -> int:
 
     print(f"\nFound {len(external_refs)} external image references:")
 
-    # Get or create document records
-    doc_records = {}
-    for doc, ref in external_refs:
-        if doc.path not in doc_records:
-            doc_record = db.get_document_by_path(doc.path)
-            if doc_record:
-                doc_id = doc_record['id']
-            else:
-                doc_id = db.upsert_document(
-                    path=doc.path,
-                    doc_id=doc.doc_id,
-                    content_hash=doc.content_hash
-                )
-            doc_records[doc.path] = doc_id
-
     # Download each external image
     downloaded = 0
     failed = 0
     skipped = 0
 
     for doc, ref in external_refs:
-        doc_id = doc_records[doc.path]
-        result = healer._heal_external_reference(doc, doc_id, ref)
+        result = healer._heal_external_reference(doc, ref)
 
         if result.action_taken == 'downloaded':
             print(f"  ✓ {ref.ref_path[:60]}... -> {result.message}")
             downloaded += 1
-        elif result.action_taken == 'existing':
-            print(f"  • {ref.ref_path[:60]}... (already exists)")
-            skipped += 1
         elif result.action_taken == 'skipped':
             print(f"  ○ {ref.ref_path[:60]}... (skipped)")
             skipped += 1
@@ -257,10 +236,23 @@ def cmd_download_external(args) -> int:
 
     print(f"\nResults:")
     print(f"  Downloaded: {downloaded}")
-    print(f"  Already exists: {skipped}")
+    print(f"  Skipped: {skipped}")
     print(f"  Failed: {failed}")
 
     return 0
+
+
+def cmd_watch(args) -> int:
+    """Run the file watcher in foreground mode."""
+    config = get_config()
+    store = DocumentStore(config.repo_root)
+    daemon = Daemon(config, store)
+
+    print(f"Starting file watcher (foreground mode)...")
+    print(f"Watching: {config.repo_root}")
+    print("Press Ctrl+C to stop")
+
+    return 0 if daemon.start() else 1
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -273,44 +265,36 @@ def main(argv: Optional[list] = None) -> int:
     subparsers = parser.add_subparsers(dest='command', help='Available commands')
 
     # init
-    init_parser = subparsers.add_parser('init', help='Initialize mdmanager')
-
-    # start
-    start_parser = subparsers.add_parser('start', help='Start background daemon')
-    start_parser.add_argument(
-        '-f', '--foreground',
-        action='store_true',
-        help='Run in foreground (don\'t daemonize)'
-    )
-
-    # stop
-    stop_parser = subparsers.add_parser('stop', help='Stop background daemon')
-
-    # status
-    status_parser = subparsers.add_parser('status', help='Show daemon status')
+    subparsers.add_parser('init', help='Initialize mdmanager')
 
     # check
-    check_parser = subparsers.add_parser('check', help='Run integrity check')
+    subparsers.add_parser('check', help='Run integrity check')
 
     # repair
-    repair_parser = subparsers.add_parser('repair', help='Force repair all issues')
+    subparsers.add_parser('repair', help='Repair all issues')
 
     # stats
-    stats_parser = subparsers.add_parser('stats', help='Show repository statistics')
+    subparsers.add_parser('stats', help='Show repository statistics')
 
     # cleanup-orphans
-    cleanup_parser = subparsers.add_parser(
+    subparsers.add_parser(
         'cleanup-orphans',
         help='Move orphan assets to orphans directory'
     )
 
     # scan
-    scan_parser = subparsers.add_parser('scan', help='Force full repository scan')
+    subparsers.add_parser('scan', help='Force full repository scan')
 
     # download-external
-    download_parser = subparsers.add_parser(
+    subparsers.add_parser(
         'download-external',
         help='Download all external images to local storage'
+    )
+
+    # watch
+    subparsers.add_parser(
+        'watch',
+        help='Run file watcher in foreground mode'
     )
 
     args = parser.parse_args(argv)
@@ -321,15 +305,13 @@ def main(argv: Optional[list] = None) -> int:
 
     commands = {
         'init': cmd_init,
-        'start': cmd_start,
-        'stop': cmd_stop,
-        'status': cmd_status,
         'check': cmd_check,
         'repair': cmd_repair,
         'stats': cmd_stats,
         'cleanup-orphans': cmd_cleanup,
         'scan': cmd_scan,
         'download-external': cmd_download_external,
+        'watch': cmd_watch,
     }
 
     return commands[args.command](args)
