@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import List, Optional, Set, Tuple
 from dataclasses import dataclass
 
-from .document import Document, ImageReference, DocumentStore
+from .document import Document, ImageReference, DocReference, DocumentStore
 from .asset import Asset, inject_timestamp, compute_md5
 from .config import Config
 from .downloader import ImageDownloader, should_download_url
@@ -48,6 +48,7 @@ class Healer:
             'assets_copied': 0,
             'cross_references_fixed': 0,
             'external_downloaded': 0,
+            'doc_links_fixed': 0,
             'errors': []
         }
 
@@ -66,6 +67,8 @@ class Healer:
                         results['cross_references_fixed'] += 1
                     elif r.action_taken == 'downloaded':
                         results['external_downloaded'] += 1
+                    elif r.action_taken == 'doc_link_fixed':
+                        results['doc_links_fixed'] += 1
             except Exception as e:
                 results['errors'].append({
                     'path': str(doc.path),
@@ -96,6 +99,13 @@ class Healer:
                 continue
 
             result = self._heal_reference(doc, ref)
+            results.append(result)
+
+        # Process each document reference
+        for ref in doc.doc_refs:
+            if ref.is_external:
+                continue
+            result = self._heal_doc_reference(doc, ref)
             results.append(result)
 
         return results
@@ -228,6 +238,60 @@ class Healer:
         # Save document
         doc.save()
 
+    def _heal_doc_reference(self, doc: Document, ref: DocReference) -> RepairResult:
+        """Heal a single inter-document link reference.
+
+        1. Check if target exists at resolved path
+        2. If not, search for target by filename in repository
+        3. If found, update the link with correct relative path
+        """
+        # Try to resolve the doc reference to an existing path
+        resolved_path = doc.resolve_doc_path(ref)
+
+        if resolved_path and resolved_path.exists():
+            # Link is valid, no fix needed
+            return RepairResult(True, f"Doc link valid: {ref.filename}", "verified")
+
+        # Link is broken - search for the target document by filename
+        target_path = self.store.find_document_by_filename(ref.filename)
+
+        if target_path is None:
+            # Also search filesystem as fallback
+            for ext in ['.md', '.markdown']:
+                for found_path in self.repo_root.rglob(f'*{ext}'):
+                    if found_path.name == ref.filename:
+                        target_path = found_path
+                        break
+                if target_path:
+                    break
+
+        if target_path is None:
+            return RepairResult(False, f"Target document not found: {ref.filename}", "missing_doc")
+
+        # Compute the correct relative path from source doc to target doc
+        new_relative_path = self._compute_relative_doc_path(doc.path, target_path)
+
+        # Update the document reference
+        old_ref_path = ref.ref_path
+        doc.update_doc_reference(old_ref_path, new_relative_path)
+        doc.save()
+
+        return RepairResult(
+            True,
+            f"Fixed doc link: {ref.filename} -> {new_relative_path}",
+            "doc_link_fixed"
+        )
+
+    def _compute_relative_doc_path(self, from_doc: Path, to_doc: Path) -> str:
+        """Compute relative path from one document to another."""
+        from_dir = from_doc.parent
+        try:
+            relative = os.path.relpath(to_doc, from_dir)
+            return relative
+        except Exception:
+            # Fallback to just the filename if path computation fails
+            return to_doc.name
+
     def check_integrity(self) -> List[dict]:
         """Check repository integrity and return list of issues."""
         issues = []
@@ -273,6 +337,39 @@ class Healer:
                 'filename': asset.filename,
                 'message': f'Asset has no references: {asset.filename}'
             })
+
+        # Check 3: Documents with broken inter-document links
+        for doc in self.store.documents.values():
+            for ref in doc.doc_refs:
+                if ref.is_external:
+                    continue
+
+                # Try to resolve the doc reference
+                resolved = doc.resolve_doc_path(ref)
+
+                if resolved and resolved.exists():
+                    continue  # Link is valid
+
+                # Link is broken - check if target exists elsewhere
+                target_path = self.store.find_document_by_filename(ref.filename)
+                if target_path is None:
+                    # Target document doesn't exist anywhere
+                    issues.append({
+                        'type': 'missing_doc',
+                        'document': str(doc.path),
+                        'target': ref.filename,
+                        'message': f'Target document missing: {ref.filename}'
+                    })
+                else:
+                    # Target exists elsewhere - link path is wrong
+                    issues.append({
+                        'type': 'broken_doc_link',
+                        'document': str(doc.path),
+                        'target': ref.filename,
+                        'current_path': ref.ref_path,
+                        'correct_location': str(target_path),
+                        'message': f'Doc link broken: {ref.ref_path} -> {ref.filename}'
+                    })
 
         return issues
 

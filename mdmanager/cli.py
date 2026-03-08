@@ -75,6 +75,7 @@ def cmd_repair(args) -> int:
     print(f"\nDocuments processed: {results['documents_processed']}")
     print(f"Assets copied: {results['assets_copied']}")
     print(f"Cross-references fixed: {results['cross_references_fixed']}")
+    print(f"Doc links fixed: {results['doc_links_fixed']}")
     print(f"External images downloaded: {results['external_downloaded']}")
 
     if results['errors']:

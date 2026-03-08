@@ -23,6 +23,16 @@ class ImageReference:
 
 
 @dataclass
+class DocReference:
+    """Represents a link to another markdown document."""
+    filename: str          # e.g., "other.md"
+    ref_path: str          # e.g., "./other.md" or "../folder/other.md"
+    link_text: str = ""    # The link text/display text
+    is_external: bool = False  # True for http/https links
+    resolved_path: Optional[Path] = None  # Absolute path if found
+
+
+@dataclass
 class Document:
     """Represents a markdown document."""
 
@@ -30,6 +40,7 @@ class Document:
     content: str
     content_hash: Optional[str] = None
     image_refs: List[ImageReference] = field(default_factory=list)
+    doc_refs: List['DocReference'] = field(default_factory=list)
 
     # Regex for matching image references
     IMG_REGEX = re.compile(
@@ -55,6 +66,7 @@ class Document:
         )
         doc.content_hash = doc._compute_content_hash()
         doc.image_refs = doc._parse_image_references()
+        doc.doc_refs = doc._parse_doc_references()
         return doc
 
     def _compute_content_hash(self) -> str:
@@ -112,6 +124,34 @@ class Document:
 
         return refs
 
+    def _parse_doc_references(self) -> List['DocReference']:
+        """Parse all inter-document links from markdown content."""
+        refs = []
+        md_extensions = {'.md', '.markdown'}
+
+        for match in self.LINK_REGEX.finditer(self.content):
+            link_text = match.group(1)
+            ref_path = match.group(2)
+
+            # Skip external links
+            if ref_path.startswith(('http://', 'https://')):
+                continue
+
+            # Check if it's a markdown file
+            decoded_path = urllib.parse.unquote(ref_path)
+            path_obj = Path(decoded_path)
+
+            if path_obj.suffix.lower() in md_extensions:
+                filename = path_obj.name
+                refs.append(DocReference(
+                    filename=filename,
+                    ref_path=ref_path,
+                    link_text=link_text,
+                    is_external=False
+                ))
+
+        return refs
+
     def _extract_filename_from_ref(self, ref_path: str, valid_extensions: Set[str]) -> Optional[str]:
         """Extract filename from a reference path, handling URL encoding."""
         decoded_path = urllib.parse.unquote(ref_path)
@@ -163,6 +203,29 @@ class Document:
             pass
 
         return None
+
+    def resolve_doc_path(self, ref: 'DocReference') -> Optional[Path]:
+        """Resolve a document reference to an absolute path."""
+        if ref.is_external:
+            return None
+
+        ref_path = urllib.parse.unquote(ref.ref_path)
+        doc_dir = self.path.parent
+
+        try:
+            resolved = (doc_dir / ref_path).resolve()
+            if resolved.exists():
+                return resolved
+        except Exception:
+            pass
+
+        return None
+
+    def update_doc_reference(self, old_ref: str, new_ref: str) -> None:
+        """Update a document reference in the content."""
+        self.content = self.content.replace(old_ref, new_ref)
+        self.doc_refs = self._parse_doc_references()
+        self.content_hash = self._compute_content_hash()
 
     def get_missing_assets(self) -> List[ImageReference]:
         """Get list of referenced assets that don't exist locally."""
@@ -280,6 +343,13 @@ class DocumentStore:
     def find_assets_by_filename(self, filename: str) -> List[Asset]:
         """Find all assets with the given filename."""
         return [asset for asset in self.assets.values() if asset.filename == filename]
+
+    def find_document_by_filename(self, filename: str) -> Optional[Path]:
+        """Find a markdown document by filename across all directories."""
+        for doc_path in self.documents.keys():
+            if doc_path.name == filename:
+                return doc_path
+        return None
 
     def get_document(self, path: Path) -> Optional[Document]:
         """Get a document by path."""
