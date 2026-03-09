@@ -1,5 +1,6 @@
 """Healer module for repairing document-asset relationships."""
 
+import os
 import shutil
 import urllib.parse
 from pathlib import Path

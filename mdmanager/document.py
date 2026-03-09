@@ -222,8 +222,20 @@ class Document:
         return None
 
     def update_doc_reference(self, old_ref: str, new_ref: str) -> None:
-        """Update a document reference in the content."""
-        self.content = self.content.replace(old_ref, new_ref)
+        """Update a document reference in the content using regex to target only links."""
+        # Escape special regex characters in old_ref for pattern matching
+        escaped_ref = re.escape(old_ref)
+
+        # Create regex pattern to match markdown links with this specific ref_path
+        # Pattern: [text](old_ref) or [text](old_ref "title")
+        pattern = r'\[([^\]]*)\]\(' + escaped_ref + r'(?:\s+"[^"]*")?\)'
+
+        def replace_link(match):
+            link_text = match.group(1)
+            return f'[{link_text}]({new_ref})'
+
+        # Replace only within markdown links
+        self.content = re.sub(pattern, replace_link, self.content)
         self.doc_refs = self._parse_doc_references()
         self.content_hash = self._compute_content_hash()
 
