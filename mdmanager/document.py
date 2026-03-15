@@ -139,7 +139,10 @@ class Document:
 
             # Check if it's a markdown file
             decoded_path = urllib.parse.unquote(ref_path)
-            path_obj = Path(decoded_path)
+            
+            # Remove URL fragment (e.g., #section) if present
+            path_without_fragment = decoded_path.split('#')[0]
+            path_obj = Path(path_without_fragment)
 
             if path_obj.suffix.lower() in md_extensions:
                 filename = path_obj.name
@@ -213,7 +216,9 @@ class Document:
         doc_dir = self.path.parent
 
         try:
-            resolved = (doc_dir / ref_path).resolve()
+            # Remove URL fragment if present before resolving
+            path_without_fragment = ref_path.split('#')[0]
+            resolved = (doc_dir / path_without_fragment).resolve()
             if resolved.exists():
                 return resolved
         except Exception:

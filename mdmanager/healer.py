@@ -11,6 +11,7 @@ from .document import Document, ImageReference, DocReference, DocumentStore
 from .asset import Asset, inject_timestamp, compute_md5
 from .config import Config
 from .downloader import ImageDownloader, should_download_url
+from .utils.path_utils import compute_shortest_relative_path, normalize_relative_path, has_redundant_navigation
 
 
 def encode_image_path(filename: str) -> str:
@@ -22,6 +23,46 @@ def encode_image_path(filename: str) -> str:
     # Quote special characters, but keep safe characters that are common in filenames
     safe_chars = '/_.-'
     return urllib.parse.quote(filename, safe=safe_chars)
+
+
+def extract_fragment(ref_path: str) -> str:
+    """Extract URL fragment from a reference path.
+    
+    Args:
+        ref_path: The reference path (e.g., "./doc.md#section")
+        
+    Returns:
+        The fragment part including #, or empty string if no fragment
+        
+    Examples:
+        >>> extract_fragment("./doc.md#section")
+        "#section"
+        >>> extract_fragment("./doc.md")
+        ""
+    """
+    if '#' in ref_path:
+        return '#' + ref_path.split('#', 1)[1]
+    return ''
+
+
+def preserve_fragment(old_ref: str, new_ref: str) -> str:
+    """Preserve URL fragment from old reference when updating to new reference.
+    
+    Args:
+        old_ref: The original reference path
+        new_ref: The new reference path
+        
+    Returns:
+        The new reference with fragment preserved from old reference
+        
+    Examples:
+        >>> preserve_fragment("./old.md#section", "../new.md")
+        "../new.md#section"
+    """
+    fragment = extract_fragment(old_ref)
+    if fragment:
+        return new_ref + fragment
+    return new_ref
 
 
 @dataclass
@@ -242,15 +283,38 @@ class Healer:
     def _heal_doc_reference(self, doc: Document, ref: DocReference) -> RepairResult:
         """Heal a single inter-document link reference.
 
-        1. Check if target exists at resolved path
-        2. If not, search for target by filename in repository
-        3. If found, update the link with correct relative path
+        1. Check if the path has redundant navigation segments
+        2. Check if target exists at resolved path
+        3. If target not found, search for target by filename in repository
+        4. Update the link with correct relative path
         """
+        # First, check if the current path has redundant navigation segments
+        has_redundant = has_redundant_navigation(ref.ref_path)
+        
         # Try to resolve the doc reference to an existing path
         resolved_path = doc.resolve_doc_path(ref)
-
+        
+        # Check if target exists
         if resolved_path and resolved_path.exists():
-            # Link is valid, no fix needed
+            # Target exists - compute the shortest path
+            shortest_path = self._compute_relative_doc_path(doc.path, resolved_path)
+            normalized_current = normalize_relative_path(ref.ref_path)
+            
+            # Fix if either:
+            # 1. The original path had redundant navigation segments, OR  
+            # 2. The normalized current path is different (e.g., wrong path to right file)
+            if has_redundant or normalized_current != shortest_path:
+                # Preserve any URL fragment from the original reference
+                new_ref_with_fragment = preserve_fragment(ref.ref_path, shortest_path)
+                doc.update_doc_reference(ref.ref_path, new_ref_with_fragment)
+                doc.save()
+                return RepairResult(
+                    True,
+                    f"Normalized doc link: {ref.ref_path} -> {new_ref_with_fragment}",
+                    "doc_link_fixed"
+                )
+            
+            # Link is valid and normalized, no fix needed
             return RepairResult(True, f"Doc link valid: {ref.filename}", "verified")
 
         # Link is broken - search for the target document by filename
@@ -272,26 +336,26 @@ class Healer:
         # Compute the correct relative path from source doc to target doc
         new_relative_path = self._compute_relative_doc_path(doc.path, target_path)
 
+        # Preserve any URL fragment from the original reference
+        new_ref_with_fragment = preserve_fragment(ref.ref_path, new_relative_path)
+
         # Update the document reference
-        old_ref_path = ref.ref_path
-        doc.update_doc_reference(old_ref_path, new_relative_path)
+        doc.update_doc_reference(ref.ref_path, new_ref_with_fragment)
         doc.save()
 
         return RepairResult(
             True,
-            f"Fixed doc link: {ref.filename} -> {new_relative_path}",
+            f"Fixed doc link: {ref.filename} -> {new_ref_with_fragment}",
             "doc_link_fixed"
         )
 
     def _compute_relative_doc_path(self, from_doc: Path, to_doc: Path) -> str:
-        """Compute relative path from one document to another."""
-        from_dir = from_doc.parent
-        try:
-            relative = os.path.relpath(to_doc, from_dir)
-            return relative
-        except Exception:
-            # Fallback to just the filename if path computation fails
-            return to_doc.name
+        """Compute relative path from one document to another.
+        
+        Uses compute_shortest_relative_path to ensure the path is normalized
+        and contains no redundant segments (e.g., ../../a/b/../../a/b).
+        """
+        return compute_shortest_relative_path(from_doc, to_doc)
 
     def check_integrity(self) -> List[dict]:
         """Check repository integrity and return list of issues."""
